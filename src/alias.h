@@ -5,6 +5,7 @@
 #include "image.h"
 
 #define MENUBAR_LAYER 0x19
+#define MENUBAR_AGENT "com.apple.MenuBarAgent"
 
 struct alias {
   bool permission;
@@ -17,6 +18,7 @@ struct alias {
   pid_t pid;
 
   struct window window;
+  AXUIElementRef element;
 
   bool color_override;
   struct color color;

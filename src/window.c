@@ -367,7 +367,7 @@ void window_disable_shadow(struct window* window) {
   CFRelease(shadow_props_cf);
 }
 
-CGImageRef window_capture(struct window* window, bool* disabled) {
+CGImageRef window_capture(struct window* window, CGRect region, bool* disabled) {
   if (g_disable_capture) {
     int64_t time = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX);
     if (g_disable_capture < 0) {
@@ -388,12 +388,12 @@ CGImageRef window_capture(struct window* window, bool* disabled) {
   SLSCaptureWindowsContentsToRectWithOptions(g_connection,
                                              &wid,
                                              true,
-                                             CGRectNull,
+                                             region,
                                              1 << 8,
                                              &image_ref  );
 
-  CGRect bounds;
-  SLSGetScreenRectForWindow(g_connection, wid, &bounds);
+  CGRect bounds = region;
+  if (CGRectIsNull(region)) SLSGetScreenRectForWindow(g_connection, wid, &bounds);
   bounds.size.width = (uint32_t) (bounds.size.width + 0.5);
   window->frame.size = bounds.size;
 

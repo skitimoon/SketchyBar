@@ -10,3 +10,4 @@ float workspace_get_scale();
 
 CGImageRef workspace_icon_for_app(char* app);
 char* workspace_copy_app_name_for_pid(pid_t pid);
+pid_t workspace_pid_for_bundle_id(char* bundle_id);

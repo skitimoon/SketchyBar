@@ -84,6 +84,13 @@ char* workspace_copy_app_name_for_pid(pid_t pid) {
   }
 }
 
+pid_t workspace_pid_for_bundle_id(char* bundle_id) {
+  @autoreleasepool {
+    NSString* ns_bundle_id = [NSString stringWithUTF8String:bundle_id];
+    return [[[NSRunningApplication runningApplicationsWithBundleIdentifier:ns_bundle_id] firstObject] processIdentifier];
+  }
+}
+
 CGImageRef workspace_icon_for_app(char* app) {
   @autoreleasepool {
     NSString* ns_app = [NSString stringWithUTF8String:app];

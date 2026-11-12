@@ -1,4 +1,5 @@
 #include "alias.h"
+#include "workspace.h"
 #include "misc/helpers.h"
 #include <CoreFoundation/CFBase.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -12,6 +13,7 @@ struct menu_item {
   uint64_t layer;
 
   CGRect bounds;
+  AXUIElementRef element;
 };
 
 void menu_item_init(struct menu_item* menu_item) {
@@ -22,6 +24,7 @@ void menu_item_init(struct menu_item* menu_item) {
 void menu_item_clear(struct menu_item* menu_item) {
   if (menu_item->name) free(menu_item->name);
   if (menu_item->owner) free(menu_item->owner);
+  if (menu_item->element) CFRelease(menu_item->element);
   memset(menu_item, 0, sizeof(struct menu_item)); 
 }
 
@@ -68,7 +71,153 @@ void menu_item_list_clear(struct menu_item_list* menu_item_list) {
   memset(menu_item_list, 0, sizeof(struct menu_item_list)); 
 }
 
+static CFTypeRef ax_copy(AXUIElementRef element, CFStringRef attribute, CFTypeID type) {
+  CFTypeRef value = NULL;
+  AXUIElementCopyAttributeValue(element, attribute, &value);
+  if (value && CFGetTypeID(value) != type) {
+    CFRelease(value);
+    value = NULL;
+  }
+  return value;
+}
+
+static bool ax_frame(AXUIElementRef element, CGRect* frame) {
+  AXValueRef origin = ax_copy(element, kAXPositionAttribute, AXValueGetTypeID());
+  AXValueRef size = ax_copy(element, kAXSizeAttribute, AXValueGetTypeID());
+  bool success = origin && size
+                 && AXValueGetValue(origin, kAXValueTypeCGPoint, &frame->origin)
+                 && AXValueGetValue(size, kAXValueTypeCGSize, &frame->size)
+                 && frame->size.width >= 1 && frame->size.height >= 1;
+
+  if (origin) CFRelease(origin);
+  if (size) CFRelease(size);
+  return success;
+}
+
+// macOS 27: The menu bar is a single window drawn by the MenuBarAgent. The
+// items in it are only exposed as accessibility children of that window, each
+// wrapping an element of the application owning the item.
+static struct menu_item_list menu_bar_agent_items(pid_t pid) {
+  struct menu_item_list menu_item_list = { 0 };
+
+  static bool prompted = false;
+  if (!AXIsProcessTrusted()) {
+    if (!prompted) {
+      CFDictionaryRef options = CFDictionaryCreate(NULL,
+                                  (const void**)&kAXTrustedCheckOptionPrompt,
+                                  (const void**)&kCFBooleanTrue,
+                                  1,
+                                  &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks           );
+      AXIsProcessTrustedWithOptions(options);
+      CFRelease(options);
+      prompted = true;
+    }
+    return menu_item_list;
+  }
+
+  // A busy agent must not be able to stall the bar
+  AXUIElementRef system = AXUIElementCreateSystemWide();
+  AXUIElementSetMessagingTimeout(system, 0.25f);
+  CFRelease(system);
+
+  AXUIElementRef agent = AXUIElementCreateApplication(pid);
+  CFArrayRef windows = ax_copy(agent, kAXWindowsAttribute, CFArrayGetTypeID());
+  for (int i = 0; windows && i < CFArrayGetCount(windows); i++) {
+    AXUIElementRef window = CFArrayGetValueAtIndex(windows, i);
+    uint32_t wid = 0;
+    if (_AXUIElementGetWindow(window, &wid) != kAXErrorSuccess) continue;
+
+    CFArrayRef children = ax_copy(window,
+                                  kAXChildrenAttribute,
+                                  CFArrayGetTypeID()   );
+
+    int child_count = children ? CFArrayGetCount(children) : 0;
+    menu_item_list.menu_items = realloc(menu_item_list.menu_items,
+                                        sizeof(struct menu_item)
+                                        * (menu_item_list.menu_item_count
+                                           + child_count                 ));
+
+    for (int j = 0; j < child_count; j++) {
+      AXUIElementRef child = CFArrayGetValueAtIndex(children, j);
+      CGRect frame;
+      if (!ax_frame(child, &frame)) continue;
+
+      // The wrappers around an item belong to the agent, the first element
+      // that does not is the item of the application owning it.
+      pid_t owner = pid;
+      AXUIElementRef element = CFRetain(child);
+      while (AXUIElementGetPid(element, &owner) == kAXErrorSuccess
+             && owner == pid                                      ) {
+        CFArrayRef nested = ax_copy(element,
+                                    kAXChildrenAttribute,
+                                    CFArrayGetTypeID()   );
+
+        bool leaf = !nested || CFArrayGetCount(nested) == 0;
+        if (!leaf) {
+          CFRelease(element);
+          element = CFRetain(CFArrayGetValueAtIndex(nested, 0));
+        }
+        if (nested) CFRelease(nested);
+        if (leaf) break;
+      }
+
+      // Only the agent is asked for an identifier, any other application
+      // would have to be woken up for it and could stall the bar.
+      CFStringRef name_ref = owner == pid ? ax_copy(element,
+                                                    kAXIdentifierAttribute,
+                                                    CFStringGetTypeID()    )
+                                          : NULL;
+
+      char* name = name_ref ? cfstring_copy(name_ref) : NULL;
+      char* owner_name = workspace_copy_app_name_for_pid(owner);
+
+      struct menu_item* menu_item = menu_item_list.menu_items
+                                    + menu_item_list.menu_item_count++;
+
+      menu_item_init(menu_item);
+      menu_item->owner = owner_name ? owner_name : string_copy(MENUBAR_AGENT);
+      menu_item->name = name ? name : string_copy("");
+      menu_item->x_pos = frame.origin.x;
+      menu_item->wid = wid;
+      menu_item->bounds = frame;
+      menu_item->element = CFRetain(child);
+
+      if (name_ref) CFRelease(name_ref);
+      CFRelease(element);
+    }
+    if (children) CFRelease(children);
+  }
+
+  if (windows) CFRelease(windows);
+  CFRelease(agent);
+  menu_item_list_sort(&menu_item_list);
+
+  // Most applications give their items no identifier, those are numbered per
+  // application from right to left instead (back to front, such that the
+  // items in front of the current one are still unnamed).
+  for (int i = (int)menu_item_list.menu_item_count - 1; i >= 0; i--) {
+    struct menu_item* item = menu_item_list.menu_items + i;
+    if (*item->name) continue;
+
+    int index = 0;
+    for (int j = 0; j < i; j++) {
+      struct menu_item* other = menu_item_list.menu_items + j;
+      if (!*other->name && strcmp(other->owner, item->owner) == 0) index++;
+    }
+
+    free(item->name);
+    item->name = malloc(32);
+    snprintf(item->name, 32, "Item-%d", index);
+  }
+
+  return menu_item_list;
+}
+
 struct menu_item_list get_menu_item_list() {
+  pid_t agent_pid = workspace_pid_for_bundle_id(MENUBAR_AGENT);
+  if (agent_pid) return menu_bar_agent_items(agent_pid);
+
   CFArrayRef window_list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll,
                                                       kCGNullWindowID        );
   int window_count = CFArrayGetCount(window_list);
@@ -165,6 +314,10 @@ void print_all_menu_items(FILE* rsp) {
       free(escaped_name);
     }
     fprintf(rsp, "\n]\n");
+  } else if (!AXIsProcessTrusted()) {
+    respond(rsp, "[!] Query (default_menu_items): No menu items found. On "
+                 "macOS 27 and later these are only available with "
+                 "Accessibility Permissions.\n");
   }
   menu_item_list_clear(&menu_item_list);
 }
@@ -193,12 +346,16 @@ void alias_init(struct alias* alias) {
   color_init(&alias->color, 0xffff0000);
   alias->update_frequency = 1;
   alias->counter = 0;
+  alias->element = NULL;
 
   window_init(&alias->window);
   image_init(&alias->image);
 }
 
 static void alias_find_window(struct alias* alias) {
+  if (alias->element) CFRelease(alias->element);
+  alias->element = NULL;
+
   struct menu_item_list menu_item_list = get_menu_item_list();
   
   for (int i = 0; i < menu_item_list.menu_item_count; ++i) {
@@ -218,6 +375,7 @@ static void alias_find_window(struct alias* alias) {
     alias->window.id = item->wid;
     alias->window.frame.size = item->bounds.size;
     alias->window.origin = item->bounds.origin;
+    if (item->element) alias->element = CFRetain(item->element);
 
     menu_item_list_clear(&menu_item_list);
     return;
@@ -230,8 +388,20 @@ static bool alias_update_image(struct alias* alias, bool forced) {
   if (alias->window.id == 0) alias_find_window(alias);
   if (alias->window.id == 0) return false;
 
+  // macOS 27: The item is a region of the menu bar window and moves within it
+  CGRect region = CGRectNull;
+  if (alias->element && !ax_frame(alias->element, &region)) {
+    alias_find_window(alias);
+    if (!alias->element || !ax_frame(alias->element, &region)) {
+      alias->window.id = 0;
+      image_destroy(&alias->image);
+      return false;
+    }
+  }
+  if (alias->element) region = CGRectIntegral(region);
+
   bool disabled = false;
-  CGImageRef image_ref = window_capture(&alias->window, &disabled);
+  CGImageRef image_ref = window_capture(&alias->window, region, &disabled);
 
   if (!image_ref) {
     if (!disabled) {
@@ -298,6 +468,7 @@ void alias_draw(struct alias* alias, CGContextRef context) {
 
 void alias_destroy(struct alias* alias) {
   image_destroy(&alias->image);
+  if (alias->element) CFRelease(alias->element);
   if (alias->name) free(alias->name);
   if (alias->owner) free(alias->owner);
   alias->name = NULL;
