@@ -283,6 +283,10 @@ void bar_item_on_click(struct bar_item* bar_item, uint32_t type, uint32_t mouse_
     }
 
     fork_exec(bar_item->click_script, &env_vars);
+  } else if (bar_item->has_alias
+             && type == kCGEventLeftMouseUp
+             && !(bar_item->update_mask & UPDATE_MOUSE_CLICKED)) {
+    alias_click(&bar_item->alias);
   }
   if (bar_item->update_mask & UPDATE_MOUSE_CLICKED)
     bar_item_update(bar_item,

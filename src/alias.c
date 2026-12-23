@@ -94,6 +94,31 @@ static bool ax_frame(AXUIElementRef element, CGRect* frame) {
   return success;
 }
 
+// The wrappers around an item belong to the agent, the first element that does
+// not is the item of the application owning it. The items of the agent itself
+// are the innermost element. While the screen is locked the tree is cyclic.
+static AXUIElementRef ax_copy_item(AXUIElementRef child, pid_t agent, pid_t* owner) {
+  *owner = agent;
+  AXUIElementRef element = CFRetain(child);
+  for (int depth = 0; depth < 8; depth++) {
+    if (AXUIElementGetPid(element, owner) != kAXErrorSuccess
+        || *owner != agent                                  ) break;
+
+    CFArrayRef nested = ax_copy(element,
+                                kAXChildrenAttribute,
+                                CFArrayGetTypeID()   );
+
+    bool leaf = !nested || CFArrayGetCount(nested) == 0;
+    if (!leaf) {
+      CFRelease(element);
+      element = CFRetain(CFArrayGetValueAtIndex(nested, 0));
+    }
+    if (nested) CFRelease(nested);
+    if (leaf) break;
+  }
+  return element;
+}
+
 // macOS 27: The menu bar is a single window drawn by the MenuBarAgent. The
 // items in it are only exposed as accessibility children of that window, each
 // wrapping an element of the application owning the item.
@@ -143,24 +168,8 @@ static struct menu_item_list menu_bar_agent_items(pid_t pid) {
       CGRect frame;
       if (!ax_frame(child, &frame)) continue;
 
-      // The wrappers around an item belong to the agent, the first element
-      // that does not is the item of the application owning it.
-      pid_t owner = pid;
-      AXUIElementRef element = CFRetain(child);
-      while (AXUIElementGetPid(element, &owner) == kAXErrorSuccess
-             && owner == pid                                      ) {
-        CFArrayRef nested = ax_copy(element,
-                                    kAXChildrenAttribute,
-                                    CFArrayGetTypeID()   );
-
-        bool leaf = !nested || CFArrayGetCount(nested) == 0;
-        if (!leaf) {
-          CFRelease(element);
-          element = CFRetain(CFArrayGetValueAtIndex(nested, 0));
-        }
-        if (nested) CFRelease(nested);
-        if (leaf) break;
-      }
+      pid_t owner;
+      AXUIElementRef element = ax_copy_item(child, pid, &owner);
 
       // Only the agent is asked for an identifier, any other application
       // would have to be woken up for it and could stall the bar.
@@ -393,9 +402,11 @@ static bool alias_update_image(struct alias* alias, bool forced) {
   if (alias->element && !ax_frame(alias->element, &region)) {
     alias_find_window(alias);
     if (!alias->element || !ax_frame(alias->element, &region)) {
+      // The item is gone, redraw once such that its last image does not stay
+      bool had_image = alias->image.image_ref;
       alias->window.id = 0;
       image_destroy(&alias->image);
-      return false;
+      return had_image;
     }
   }
   if (alias->element) region = CGRectIntegral(region);
@@ -447,7 +458,20 @@ bool alias_update(struct alias* alias, bool forced) {
   return false;
 }
 
+// macOS 27: Opens the menu of the item the alias shows
+void alias_click(struct alias* alias) {
+  pid_t agent, owner;
+  if (!alias->element
+      || AXUIElementGetPid(alias->element, &agent) != kAXErrorSuccess) return;
+
+  AXUIElementRef item = ax_copy_item(alias->element, agent, &owner);
+  AXUIElementPerformAction(item, kAXPressAction);
+  CFRelease(item);
+}
+
 void alias_draw(struct alias* alias, CGContextRef context) {
+  if (!alias->image.image_ref) return;
+
   if (alias->color_override) {
     CGContextSaveGState(context);
     image_draw(&alias->image, context);
